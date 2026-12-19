@@ -25,7 +25,7 @@ export default function Navbar({ user, onOpenAuth, onLogout, health }) {
             </div>
             <div className="text-[11px] font-medium text-[#5A6E6D] mt-0.5 flex items-center gap-1">
               <Sparkles className="h-3 w-3 text-[#E06D44]" />
-              {health?.gemini_configured ? 'Gemini Live Mode' : 'RAG Smart Assistant'}
+              {health?.gemini_configured ? 'Gemini Live Mode' : 'Live Web Mode'}
             </div>
           </div>
         </Link>

@@ -16,7 +16,7 @@ class Config:
 
     # Generative AI (Google Gemini)
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-    GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash").strip()
+    GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
 
     # External APIs
     OPENWEATHER_API_KEY = os.getenv("OPENWEATHER_API_KEY", "").strip()

@@ -1,12 +1,12 @@
 """Generative AI Service for TravelMate AI.
 
-Uses Google Gemini REST API when GEMINI_API_KEY is configured, grounded with local
-RAG knowledge-base context and structured JSON output. When no API key is set,
-uses an intelligent NLP intent-and-entity parser + RAG builder so every feature
-and follow-up conversation works smoothly right out of the box.
+Priority 1: Live Google Gemini multi-turn conversation (handles ANY destination
+worldwide, recommendations, budgets, hotels, weather, and follow-up edits).
+Priority 2: Free live web fallback (Wikipedia REST API + Open-Meteo weather) so
+asking about Japan, Paris, Bali, Tokyo, etc. returns real destination information
+even before a GEMINI_API_KEY is configured — never hardcoded Tamil Nadu defaults.
 """
 
-import json
 import re
 from typing import Any, Dict, List, Optional, Tuple
 import requests
@@ -22,66 +22,99 @@ from travel_service import (
 from budget import estimate_budget
 from weather_service import get_weather
 
-SYSTEM_PROMPT = """You are TravelMate AI, an intelligent travel planning assistant.
+SYSTEM_PROMPT = """You are TravelMate AI, an intelligent, real-time global travel planning assistant — similar to Gemini, specialized in travel.
 
-Your task is to help users plan personalized trips based on their destination, budget, duration, number of travellers and interests.
+Your capabilities:
+1. Recommend destinations anywhere in the world (countries, cities, hill stations, beaches, hidden gems) tailored to the user's request.
+2. Generate realistic, well-structured day-wise travel itineraries for ANY destination worldwide.
+3. Estimate transportation, accommodation, food, and sightseeing expenses in the appropriate currency (default INR ₹ for Indian users unless another currency makes sense).
+4. Suggest hotels/stays, local food, cultural etiquette, best seasons, and transport options.
+5. Answer follow-up questions seamlessly using conversation history (e.g., "reduce budget", "change Day 2", "add nightlife").
 
-Responsibilities:
-1. Understand the user's travel requirements.
-2. Recommend suitable destinations.
-3. Generate day-wise travel itineraries.
-4. Estimate transportation, accommodation, food and sightseeing expenses.
-5. Suggest tourist attractions and travel activities.
-6. Recommend accommodation and transportation options.
-7. Answer follow-up questions using previous conversation context.
-8. Modify itineraries based on user preferences.
+Rules:
+- ALWAYS directly answer the exact place, country, or question the user asked about. Never substitute a different destination.
+- Clearly mark estimated costs and sample hotel names as estimates — never claim live room availability or confirmed ticket prices.
+- Use any provided live weather or local RAG context naturally.
+- Use crisp, readable markdown (bold titles, bullet points, ### Day headings).
+- Ask concise follow-up questions only when genuinely needed."""
 
-IMPORTANT RULES:
-- Always consider the user's available budget.
-- Generate realistic and organized itineraries.
-- Do not invent live hotel availability, confirmed ticket prices, or live schedules.
-- Clearly identify estimated costs as estimates.
-- Use verified/local RAG context provided to you whenever available.
-- Ask concise follow-up questions when essential information is missing.
-- Maintain context of the current trip.
-- Be friendly, crisp, well-structured, and helpful."""
+STOP_WORDS = {
+    "a", "an", "the", "me", "my", "to", "in", "for", "of", "on", "at", "from",
+    "with", "about", "place", "places", "trip", "travel", "visit", "plan",
+    "suggest", "recommend", "best", "good", "top", "nice", "cheap", "budget",
+    "under", "days", "day", "week", "hotels", "hotel", "stay", "weather",
+    "temperature", "climate", "itinerary", "friends", "family", "solo",
+    "couple", "some", "any", "somewhere", "near", "around", "this", "that",
+    "it", "is", "are", "what", "where", "which", "how", "can", "you", "i",
+    "want", "go", "going", "need", "please", "tell", "give", "show", "create",
+    "reduce", "change", "modify", "update", "replace", "revise", "second",
+    "first", "third", "food", "eat", "things", "do", "see", "tourist",
+    "attractions", "destinations", "destination", "vacation", "holiday",
+}
+
+
+def _extract_place_phrase(text: str) -> Optional[str]:
+    """Extracts any freeform global destination name (e.g. 'Japan', 'Paris', 'New York')."""
+    patterns = [
+        r"\b(?:trip|travel|visit|plan|going|go|fly|head)\s+(?:to|in|for|around)\s+([a-zA-Z][a-zA-Z\s\-]{1,35}?)(?:\s+(?:for|with|from|under|in\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)|budget|on|this|next)|[.,?!]|$)",
+        r"\b(?:places?|attractions?|things\s+to\s+do|hotels?|stays?|resorts?|hostels?|weather|climate|temperature|food)\s+(?:in|at|for|around|near)\s+([a-zA-Z][a-zA-Z\s\-]{1,35}?)(?:\s+(?:for|with|from|under|budget|this|next)|[.,?!]|$)",
+        r"\b(?:about|explore|discover)\s+([a-zA-Z][a-zA-Z\s\-]{1,35}?)(?:\s+(?:for|with|under)|[.,?!]|$)",
+    ]
+    for pat in patterns:
+        m = re.search(pat, text, re.IGNORECASE)
+        if m:
+            candidate = m.group(1).strip(" .?!,-")
+            words = [w for w in candidate.split() if w.lower() not in {"a", "the", "my", "some", "any", "nice", "good", "best"}]
+            cleaned = " ".join(words).strip()
+            if cleaned and cleaned.lower() not in STOP_WORDS and len(cleaned) >= 2:
+                return cleaned.title()
+    return None
 
 
 def extract_entities(message: str, current_context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """NLP regex/heuristic extractor that merges new entities with current session context."""
+    """NLP entity extractor that recognizes BOTH local catalog places and any global destination."""
     ctx = dict(current_context or {})
     text = message.strip()
     low = text.lower()
 
-    # Detect destination
+    # 1. Check local catalog first
+    matched_local = None
     for key, data in DESTINATIONS.items():
         if re.search(rf"\b{re.escape(key)}\b", low) or data["name"].lower() in low:
-            ctx["destination"] = data["name"]
+            matched_local = data["name"]
             break
+
+    if matched_local:
+        ctx["destination"] = matched_local
+    else:
+        # 2. Detect ANY international/global destination phrase (Japan, Paris, Bali, etc.)
+        global_place = _extract_place_phrase(text)
+        if global_place:
+            ctx["destination"] = global_place
 
     # Detect starting location ("from <city>")
     m_from = re.search(r"\bfrom\s+([a-zA-Z ]{3,22}?)(?:\s+to|\s+for|\s+with|\.|,|$)", text, re.IGNORECASE)
     if m_from:
         ctx["starting_location"] = m_from.group(1).strip().title()
 
-    # Detect duration (e.g., "3 days", "three days", "5-day")
+    # Detect duration
     word_nums = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7}
     m_days = re.search(r"\b(\d{1,2})\s*-?\s*days?\b", low)
     if m_days:
-        ctx["duration"] = max(1, min(10, int(m_days.group(1))))
+        ctx["duration"] = max(1, min(14, int(m_days.group(1))))
     else:
         for w, n in word_nums.items():
             if re.search(rf"\b{w}\s*-?\s*days?\b", low):
                 ctx["duration"] = n
                 break
 
-    # Detect budget (₹15,000, Rs 7000, 10k, under 5000)
-    m_budget = re.search(r"(?:₹|rs\.?|inr|budget(?:\s+is|\s+of|\s+to)?|under)\s*([\d,]+)\s*(k)?", low)
+    # Detect budget
+    m_budget = re.search(r"(?:₹|rs\.?|inr|\$|usd|budget(?:\s+is|\s+of|\s+to)?|under)\s*([\d,]+)\s*(k)?", low)
     if m_budget:
         val = float(m_budget.group(1).replace(",", ""))
         if m_budget.group(2) == "k":
             val *= 1000
-        if val >= 500:
+        if val >= 50:
             ctx["target_budget"] = val
 
     # Detect travellers
@@ -92,12 +125,9 @@ def extract_entities(message: str, current_context: Optional[Dict[str, Any]] = N
         ctx["travellers"] = 1
     elif "couple" in low or "wife" in low or "husband" in low:
         ctx["travellers"] = 2
-    elif "friends" in low or "group" in low:
-        ctx.setdefault("travellers", 4)
-    elif "family" in low:
+    elif "friends" in low or "group" in low or "family" in low:
         ctx.setdefault("travellers", 4)
 
-    # Preferences
     for mode in ["flight", "train", "bus", "car", "taxi"]:
         if re.search(rf"\b{mode}\b", low):
             ctx["transportation_preference"] = mode.title()
@@ -109,13 +139,12 @@ def extract_entities(message: str, current_context: Optional[Dict[str, Any]] = N
             break
 
     interests = []
-    for kw in ["nature", "beach", "beaches", "hill", "adventure", "history", "culture", "food", "shopping", "trekking"]:
+    for kw in ["nature", "beach", "beaches", "hill", "adventure", "history", "culture", "food", "shopping", "trekking", "anime", "temple", "nightlife"]:
         if kw in low:
             interests.append(kw.rstrip("s").title())
     if interests:
         ctx["interests"] = list(dict.fromkeys(interests))
 
-    # Day change intent
     m_day_change = re.search(r"(?:change|modify|update|revise|replace).*?(?:day\s*(\d+)|second day|first day|third day)", low)
     if m_day_change:
         if m_day_change.group(1):
@@ -132,27 +161,108 @@ def extract_entities(message: str, current_context: Optional[Dict[str, Any]] = N
     return ctx
 
 
-def _call_gemini(prompt: str) -> Optional[str]:
+def _call_gemini(
+    message: str,
+    history: List[Dict[str, str]],
+    extra_context: str = "",
+) -> Tuple[Optional[str], Optional[str]]:
+    """Calls Gemini REST API with full multi-turn history and automatic model fallback."""
     if not Config.GEMINI_API_KEY:
-        return None
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{Config.GEMINI_MODEL}:generateContent"
+        return None, "missing_key"
+
+    contents = []
+    for h in history[-10:]:
+        if h.get("user_message"):
+            contents.append({"role": "user", "parts": [{"text": h["user_message"]}]})
+        if h.get("ai_response"):
+            contents.append({"role": "model", "parts": [{"text": h["ai_response"][:1800]}]})
+
+    user_prompt = message if not extra_context else f"{message}\n\n[Live Reference Context]\n{extra_context}"
+    contents.append({"role": "user", "parts": [{"text": user_prompt}]})
+
+    models_to_try = list(dict.fromkeys([Config.GEMINI_MODEL, "gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]))
+    last_error = None
+
+    for model in models_to_try:
+        if not model:
+            continue
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        try:
+            resp = requests.post(
+                url,
+                params={"key": Config.GEMINI_API_KEY},
+                json={
+                    "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+                    "contents": contents,
+                    "generationConfig": {"temperature": 0.7, "maxOutputTokens": 1500},
+                },
+                timeout=22,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                candidates = data.get("candidates") or []
+                if candidates:
+                    text = candidates[0]["content"]["parts"][0]["text"]
+                    return text, None
+            else:
+                try:
+                    err_msg = resp.json().get("error", {}).get("message", resp.text[:200])
+                except Exception:
+                    err_msg = resp.text[:200]
+                last_error = f"{model} ({resp.status_code}): {err_msg}"
+                if resp.status_code in (400, 403):
+                    # Likely invalid API key — stop retrying
+                    break
+        except Exception as exc:
+            last_error = f"{model}: {exc}"
+
+    return None, last_error or "Unknown Gemini API error"
+
+
+def _fetch_live_destination_info(query: str) -> Dict[str, Any]:
+    """Fetches real-time factual travel info from Wikipedia REST API (free, no key needed)."""
+    headers = {"User-Agent": "TravelMateAI/1.0 (Educational Travel Planner)"}
+    result = {"summary": None, "title": query.title(), "related": [], "url": None}
+
     try:
-        resp = requests.post(
-            url,
-            params={"key": Config.GEMINI_API_KEY},
-            json={
-                "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                "generationConfig": {"temperature": 0.65, "maxOutputTokens": 1200},
-            },
-            timeout=18,
+        # Summary of the destination itself
+        slug = requests.utils.quote(query.replace(" ", "_"))
+        s_resp = requests.get(
+            f"https://en.wikipedia.org/api/rest_v1/page/summary/{slug}",
+            headers=headers,
+            timeout=6,
         )
-        if resp.status_code == 200:
-            data = resp.json()
-            return data["candidates"][0]["content"]["parts"][0]["text"]
+        if s_resp.status_code == 200:
+            s_data = s_resp.json()
+            if s_data.get("type") != "disambiguation" and s_data.get("extract"):
+                result["title"] = s_data.get("title", result["title"])
+                result["summary"] = s_data.get("extract")
+                result["url"] = s_data.get("content_urls", {}).get("desktop", {}).get("page")
+
+        # Search for real tourist attractions/places in that destination
+        sr = requests.get(
+            "https://en.wikipedia.org/w/api.php",
+            params={
+                "action": "query",
+                "list": "search",
+                "srsearch": f"best tourist attractions places to visit in {query}",
+                "format": "json",
+                "srlimit": 5,
+            },
+            headers=headers,
+            timeout=6,
+        )
+        if sr.status_code == 200:
+            hits = sr.json().get("query", {}).get("search", [])
+            for h in hits:
+                title = h.get("title", "")
+                snippet = re.sub(r"<[^>]+>", "", h.get("snippet", "")).strip()
+                if title and title.lower() != result["title"].lower():
+                    result["related"].append({"title": title, "snippet": snippet})
     except Exception:
-        return None
-    return None
+        pass
+
+    return result
 
 
 def generate_chat_reply(
@@ -165,6 +275,7 @@ def generate_chat_reply(
     updated_ctx = extract_entities(message, trip_context)
 
     dest_name = updated_ctx.get("destination")
+    local_dest = find_destination(dest_name) if dest_name else None
     duration = int(updated_ctx.get("duration", 3))
     travellers = int(updated_ctx.get("travellers", 2))
     budget_val = float(updated_ctx.get("target_budget", 15000))
@@ -172,12 +283,76 @@ def generate_chat_reply(
     stay_pref = updated_ctx.get("accommodation_preference", "Budget Hotel")
     trans_pref = updated_ctx.get("transportation_preference", "Bus")
 
-    # Handle weather question directly
-    if "weather" in low or "climate" in low or "temperature" in low:
+    # Build optional structured plan only when the destination matches our local RAG catalog
+    # (so Dashboard/Budget/Map still populate nicely without overwriting foreign places with Ooty!)
+    plan = None
+    extra_ctx_parts = []
+    if dest_name:
+        if any(k in low for k in ["weather", "climate", "temperature"]):
+            w = get_weather(dest_name)
+            extra_ctx_parts.append(
+                f"Live Weather for {w['city']}: {w['temp_c']}°C, {w['condition']}, "
+                f"Humidity {w['humidity']}%, Wind {w['wind_kmh']} km/h (source: {w['source']})."
+            )
+        if local_dest:
+            extra_ctx_parts.append(build_rag_context(dest_name))
+            is_trip_req = any(k in low for k in ["plan", "itinerary", "trip", "days", "day", "budget", "reduce", "change", "modify"])
+            if is_trip_req:
+                modify_day = updated_ctx.get("modify_day")
+                plan = build_structured_itinerary_fallback(
+                    destination_name=dest_name,
+                    duration=duration,
+                    budget=budget_val,
+                    travellers=travellers,
+                    starting_location=start_loc,
+                    interests=updated_ctx.get("interests"),
+                    accommodation_pref=stay_pref,
+                    transportation_pref=trans_pref,
+                    day_to_replace=modify_day,
+                )
+                plan["budget"] = estimate_budget(
+                    destination=dest_name,
+                    duration=duration,
+                    travellers=travellers,
+                    target_budget=budget_val,
+                    accommodation_preference=stay_pref,
+                    transportation_preference=trans_pref,
+                    itinerary_days=plan["days"],
+                )
+                plan["weather"] = get_weather(dest_name)
+                extra_ctx_parts.append(
+                    f"Deterministic Local Budget Estimate: Total ₹{plan['budget']['estimated_total']:,.0f} "
+                    f"vs Target ₹{plan['budget']['target_budget']:,.0f} ({plan['budget']['status']})."
+                )
+
+    # 1. ALWAYS try live Gemini first when configured!
+    if Config.GEMINI_API_KEY:
+        gemini_text, gemini_err = _call_gemini(message, history, "\n\n".join(extra_ctx_parts))
+        if gemini_text:
+            if plan:
+                plan["source"] = "gemini_live"
+            return gemini_text, updated_ctx, plan
+        # If key is set but call failed, tell the user clearly instead of returning wrong place data!
+        return (
+            f"I couldn't reach **Google Gemini** right now (`{gemini_err}`).\n\n"
+            f"Please check that your `GEMINI_API_KEY` in `.env` is valid and restart the backend server.",
+            updated_ctx,
+            None,
+        )
+
+    # 2. NO GEMINI KEY — Intelligent Real-Time Free Fallback (Open-Meteo + Wikipedia + Local RAG)
+
+    # Weather questions work live for ANY city worldwide via Open-Meteo!
+    if any(k in low for k in ["weather", "climate", "temperature"]):
         target = dest_name or "Ooty"
         w = get_weather(target)
+        label = (
+            "Live OpenWeather" if w["source"] == "openweather_live"
+            else "Live Open-Meteo" if w["source"] == "openmeteo_live"
+            else "Seasonal Estimate"
+        )
         reply = (
-            f"**Weather in {w['city']}** ({'Live OpenWeather' if w['source']=='openweather_live' else 'Seasonal Estimate'}):\n\n"
+            f"**Weather in {w['city']}** (*{label}*):\n\n"
             f"- **Temperature:** {w['temp_c']}°C (feels like {w.get('feels_like_c', w['temp_c'])}°C)\n"
             f"- **Condition:** {w['condition']}\n"
             f"- **Humidity:** {w['humidity']}% | **Wind:** {w['wind_kmh']} km/h\n\n"
@@ -185,112 +360,98 @@ def generate_chat_reply(
         )
         return reply, updated_ctx, None
 
-    # Handle destination recommendation query without specific destination change
-    if any(k in low for k in ["suggest", "recommend place", "where to go", "places to visit in tamil nadu", "under ₹", "under rs"]):
+    # Local Tamil Nadu / India catalog recommendation ONLY when user didn't ask about another global place
+    if (
+        not dest_name
+        and any(k in low for k in ["suggest", "recommend", "where to go", "places to visit", "under ₹", "under rs"])
+        and ("tamil nadu" in low or "india" in low or "under" in low or not any(c.isalpha() for c in low.replace("suggest", "").replace("place", "")))
+    ):
         state_filter = "Tamil Nadu" if "tamil nadu" in low else None
         per_person = budget_val / max(1, travellers) if "group" in low or "friends" in low else budget_val
-        if "under" in low and per_person < 12000:
-            matches = list_destinations(budget=per_person, state=state_filter)
-        else:
-            matches = list_destinations(state=state_filter)
+        matches = (
+            list_destinations(budget=per_person, state=state_filter)
+            if "under" in low and per_person < 12000
+            else list_destinations(state=state_filter)
+        )
         if not matches:
-            matches = list_destinations()[:3]
-        lines = [f"Here are great destinations matching your preferences (estimated costs):"]
+            matches = list_destinations()[:4]
+        lines = ["Here are great destinations matching your preferences (estimated costs):"]
         for m in matches[:4]:
             lines.append(
                 f"\n**{m['name']}** ({m['state']}) — *{m['tagline']}*\n"
                 f"- Ideal duration: {m['ideal_days']} days | Est. minimum: **₹{m['min_budget_per_person']:,.0f}/person**\n"
                 f"- Best time: {m['best_season']} | Vibe: {', '.join(m['category'])}"
             )
-        lines.append("\nTell me which one catches your eye (e.g., *\"Plan a 3-day trip to Yercaud under ₹10,000\"*) and I'll craft your full itinerary!")
+        lines.append("\n> *Want suggestions for anywhere in the world (like Japan, Europe, or Bali)? Just ask, or add `GEMINI_API_KEY` in `.env` for full Gemini AI replies!*")
         return "\n".join(lines), updated_ctx, None
 
-    # Handle hotel recommendation query
-    if any(k in low for k in ["hotel", "stay", "accommodation", "resort", "hostel", "homestay"]) and "plan" not in low:
-        target = dest_name or "Ooty"
-        d = find_destination(target) or DESTINATIONS["ooty"]
+    # Hotel query for local catalog destinations
+    if local_dest and any(k in low for k in ["hotel", "stay", "accommodation", "resort", "hostel", "homestay"]) and "plan" not in low:
         lines = [
-            f"Here are sample accommodation options in **{d['name']}** (*reference suggestions — verify live availability & pricing before booking*):\n"
+            f"Here are sample accommodation options in **{local_dest['name']}** (*reference suggestions — verify live availability & pricing before booking*):\n"
         ]
-        for h in d["accommodations"]:
+        for h in local_dest["accommodations"]:
             lines.append(f"- **{h['name']}** ({h['type']}, {h['area']}) — est. {h['price_range']} (★ {h['rating']})")
-        lines.append("\nWant me to update your budget using a **Hostel**, **Homestay**, or **Resort**?")
         return "\n".join(lines), updated_ctx, None
 
-    # If user still hasn't specified a destination, ask friendly follow-up
-    if not dest_name:
-        return (
-            "I'd love to plan your trip! Tell me a couple of details so I can personalize it:\n\n"
-            "- **Destination** (or region, like *Tamil Nadu hill stations*)\n"
-            "- **Duration** (e.g., 3 days)\n"
-            "- **Approximate budget** & **number of travellers**\n\n"
-            "Try: *\"Plan a 3-day trip to Ooty for 4 friends under ₹15,000\"*",
-            updated_ctx,
-            None,
+    # If user asked about a destination in our local RAG catalog -> structured itinerary!
+    if local_dest and plan:
+        modify_day = updated_ctx.get("modify_day")
+        header = (
+            f"Updated **Day {modify_day}** for your **{plan['destination']}** trip!"
+            if modify_day
+            else f"Here is your personalized **{duration}-day {plan['destination']} itinerary** for **{travellers} traveller(s)** from **{start_loc}**:"
         )
+        lines = [header, ""]
+        for day in plan["days"]:
+            lines.append(f"### Day {day['day_number']}: {day['theme']}")
+            for act in day["activities"]:
+                lines.append(f"- **{act['time']} — {act['place']}** ({act['duration']}): {act['description']}")
+            lines.append("")
+        bi = plan["budget"]
+        lines.append("### Estimated Budget Summary *(approx. estimates)*")
+        for c in bi["categories"]:
+            lines.append(f"- **{c['name']}:** ₹{c['amount']:,.0f}")
+        lines.append(f"- **Estimated Total:** **₹{bi['estimated_total']:,.0f}** *(₹{bi['per_person_estimate']:,.0f}/person)*")
+        lines.append("\n> *Add `GEMINI_API_KEY` to `.env` for full conversational Gemini AI replies & custom global planning.*")
+        return "\n".join(lines), updated_ctx, plan
 
-    # Generate structured plan (RAG + deterministic budget)
-    modify_day = updated_ctx.get("modify_day")
-    plan = build_structured_itinerary_fallback(
-        destination_name=dest_name,
-        duration=duration,
-        budget=budget_val,
-        travellers=travellers,
-        starting_location=start_loc,
-        interests=updated_ctx.get("interests"),
-        accommodation_pref=stay_pref,
-        transportation_pref=trans_pref,
-        day_to_replace=modify_day,
-    )
-    budget_info = estimate_budget(
-        destination=dest_name,
-        duration=duration,
-        travellers=travellers,
-        target_budget=budget_val,
-        accommodation_preference=stay_pref,
-        transportation_preference=trans_pref,
-        itinerary_days=plan["days"],
-    )
-    plan["budget"] = budget_info
-    plan["weather"] = get_weather(dest_name)
+    # If user asked about ANY OTHER PLACE worldwide (Japan, Tokyo, Paris, Bali, Dubai, etc.) -> Live Wikipedia + Open-Meteo!
+    if dest_name and not local_dest:
+        info = _fetch_live_destination_info(dest_name)
+        wx = get_weather(dest_name)
+        lines = [f"### Explore {info['title']} *(Live Web Travel Lookup)*", ""]
+        if info["summary"]:
+            lines.append(info["summary"])
+            lines.append("")
+        if wx.get("source") == "openmeteo_live":
+            lines.append(
+                f"**Current Weather in {wx['city']}:** {wx['temp_c']}°C, {wx['condition']} "
+                f"(Humidity {wx['humidity']}%, Wind {wx['wind_kmh']} km/h) — *{wx['packing_tip']}*"
+            )
+            lines.append("")
+        if info["related"]:
+            lines.append(f"### Popular Places & Guides for {info['title']}")
+            for r in info["related"][:4]:
+                snippet = r["snippet"][:180] + ("..." if len(r["snippet"]) > 180 else "")
+                lines.append(f"- **{r['title']}** — {snippet}")
+            lines.append("")
+        if info["url"]:
+            lines.append(f"More background: {info['url']}")
+            lines.append("")
+        lines.append(
+            "> **Note:** You're currently in *Live Web Fallback* mode (no `GEMINI_API_KEY` set). "
+            "Add your free Gemini API key in `.env` and restart the backend for full day-by-day Gemini AI itineraries, budgets, and follow-up chats for any destination worldwide!"
+        )
+        return "\n".join(lines), updated_ctx, None
 
-    # Try Gemini first for rich conversational prose grounded in RAG context
-    rag_ctx = build_rag_context(dest_name)
-    hist_snippet = "\n".join([f"User: {h['user_message']}\nAI: {h['ai_response'][:300]}" for h in history[-4:]])
-    prompt = (
-        f"Conversation history:\n{hist_snippet}\n\n"
-        f"RAG Travel Context:\n{rag_ctx}\n\n"
-        f"Computed Deterministic Budget Estimate: Total ₹{budget_info['estimated_total']:,.0f} vs Target ₹{budget_info['target_budget']:,.0f} ({budget_info['status']}). "
-        f"Breakdown: {budget_info['breakdown_map']}\n\n"
-        f"Current Request: {message}\n\n"
-        f"Respond warmly with a clear day-wise {duration}-day itinerary for {dest_name} ({travellers} travellers, from {start_loc}), "
-        f"noting costs are estimates. Keep it crisp and scannable with markdown headings."
+    # Friendly prompt if truly no destination or request was detected
+    return (
+        "Tell me any destination in the world you want to explore — for example:\n\n"
+        "- *\"Suggest places to visit in Japan\"*\n"
+        "- *\"Plan a 3-day trip to Ooty under ₹15,000\"*\n"
+        "- *\"What is the weather in Tokyo?\"*\n\n"
+        "> *Tip: Add your `GEMINI_API_KEY` in `.env` to unlock full Gemini Live Mode!*",
+        updated_ctx,
+        None,
     )
-    gemini_reply = _call_gemini(prompt)
-    if gemini_reply:
-        plan["source"] = "gemini_rag"
-        return gemini_reply, updated_ctx, plan
-
-    # Crisp grounded fallback response
-    header = (
-        f"Updated **Day {modify_day}** for your **{plan['destination']}** trip!"
-        if modify_day
-        else f"Here is your personalized **{duration}-day {plan['destination']} itinerary** for **{travellers} traveller(s)** from **{start_loc}**:"
-    )
-    lines = [header, ""]
-    for day in plan["days"]:
-        lines.append(f"### Day {day['day_number']}: {day['theme']}")
-        for act in day["activities"]:
-            lines.append(f"- **{act['time']} — {act['place']}** ({act['duration']}): {act['description']}")
-        lines.append("")
-
-    lines.append("### Estimated Budget Summary *(approx. estimates)*")
-    for c in budget_info["categories"]:
-        lines.append(f"- **{c['name']}:** ₹{c['amount']:,.0f}")
-    lines.append(f"- **Estimated Total:** **₹{budget_info['estimated_total']:,.0f}** *(₹{budget_info['per_person_estimate']:,.0f}/person)*")
-    if budget_info["status"] == "over_budget":
-        lines.append(f"\n> **Heads up:** {budget_info['recommendations'][0]} {budget_info['recommendations'][1] if len(budget_info['recommendations'])>1 else ''}")
-    else:
-        lines.append(f"\n> **Within budget:** Fits your ₹{budget_val:,.0f} target with an estimated ₹{budget_info['difference']:,.0f} cushion.")
-    lines.append("\nYou can open **Itinerary & Budget** to inspect the interactive map, edit days, or save & export as PDF. Try saying *\"Reduce the budget to ₹8,000\"* or *\"Change Day 2\"*!")
-    return "\n".join(lines), updated_ctx, plan
